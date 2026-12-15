@@ -292,8 +292,15 @@ def q_s8_hr_conditions(f: BoDFilters) -> tuple[str, dict[str, Any]]:
                    `High Risk top 7 select` calcs.
       * `reference` – total follow-up count for the selected visit type
                      across ALL patients (the 100% bar).
-      * `per_hr`  – top-N HR conditions after applying Filter-2 (on
-                   hr_top7_calc) and Filter-3 (on hr_top7_select_calc).
+      * `per_hr`  – every HR condition admitted by Filter-2 (on hr_top7_calc)
+                   and Filter-3 (on hr_top7_select_calc). Deliberately NOT
+                   capped at top-N: in the workbook the `High Risk Condition
+                   Set` is a membership test consumed by the `High Risk Top 7`
+                   calc, and it never limits the marks drawn. Re-applying
+                   `top_n` as a row LIMIT here silently discarded any condition
+                   added via the "High Risk Conditions" shelf, because the
+                   shelf only offers conditions outside the top-N and those
+                   therefore always sort last.
 
     Every row returned has: HIGH_RISK_CONDITION, N_EPISODES_WITH_FU,
     N_FOLLOWUP_VISITS.  Reference row uses HIGH_RISK_CONDITION='REFERENCE'.
@@ -383,7 +390,6 @@ def q_s8_hr_conditions(f: BoDFilters) -> tuple[str, dict[str, Any]]:
               {f3_pred}
             GROUP BY HIGH_RISK_CONDITION
             ORDER BY N_FOLLOWUP_VISITS DESC
-            LIMIT {top_n}
         )
         SELECT * FROM reference
         UNION ALL
@@ -426,8 +432,23 @@ def q_s8_top7_list(f: BoDFilters) -> tuple[str, dict[str, Any]]:
 
 
 def q_s9_hr_conditions_by_cohort(f: BoDFilters) -> tuple[str, dict[str, Any]]:
-    """Section-9 data: same shape as S8 (reference + top-N HR) but split by
-    Treated / Untreated cohort. Uses the same local filters as S8.
+    """Section-9 data: same shape as S8 (reference + HR conditions) but split
+    by Treated / Untreated cohort. Uses the same local filters as S8.
+
+    Ordering mirrors the workbook, which applies ONE identical
+    `<computed-sort>` to BOTH HR worksheets — BoD5V(Covid) (2) and (3):
+        column=[HIGH_RISK_CONDITION] direction=DESC using=[# Encounters]
+    so the two charts can never disagree on condition order. Because S9 is
+    grouped by (condition, cohort), ordering on the raw measure would
+    interleave Treated and Untreated across conditions; the `COND_TOTAL`
+    window SUM gives each condition a single sort key. The trailing CASE
+    reproduces the workbook's `<manual-sort>` dictionary ["Treated",
+    "Untreated"].
+
+    Note there is deliberately no `HIGH_RISK_CONDITION IN (SELECT ... FROM
+    top7)` predicate here. Neither HR worksheet in the workbook carries such a
+    filter, and S8 does not either; it made S9 structurally incapable of ever
+    rendering a condition selected from the "High Risk Conditions" shelf.
 
     Every row: HIGH_RISK_CONDITION, ORD (0=reference, 1=HR), COHORT,
                N_EPISODES_WITH_FU, N_FOLLOWUP_VISITS.
@@ -505,15 +526,28 @@ def q_s9_hr_conditions_by_cohort(f: BoDFilters) -> tuple[str, dict[str, Any]]:
             {where}
               AND HIGH_RISK_CONDITION IS NOT NULL
               AND HIGH_RISK_CONDITION NOT IN ('NO HIGH RISK CONDITION','ALL HR CONDITIONS')
-              AND HIGH_RISK_CONDITION IN (SELECT HIGH_RISK_CONDITION FROM top7)
               {f2_pred}
               {f3_pred}
             GROUP BY 1, 3
+        ),
+        combined AS (
+            SELECT * FROM reference
+            UNION ALL
+            SELECT * FROM per_hr
+        ),
+        keyed AS (
+            SELECT c.*,
+                   SUM(N_FOLLOWUP_VISITS) OVER (PARTITION BY HIGH_RISK_CONDITION)
+                       AS COND_TOTAL
+            FROM combined c
         )
-        SELECT * FROM reference
-        UNION ALL
-        SELECT * FROM per_hr
-        ORDER BY ORD, HIGH_RISK_CONDITION, COHORT
+        SELECT HIGH_RISK_CONDITION, ORD, COHORT,
+               N_EPISODES_WITH_FU, N_FOLLOWUP_VISITS
+        FROM keyed
+        ORDER BY ORD,
+                 COND_TOTAL DESC,
+                 HIGH_RISK_CONDITION,
+                 CASE WHEN COHORT = 'Treated' THEN 0 ELSE 1 END
     """
     return sql, binds
 
